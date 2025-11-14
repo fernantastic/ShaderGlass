@@ -42,6 +42,57 @@ LRESULT CALLBACK ParamsWindow::WndProcProxy(HWND hWnd, UINT msg, WPARAM wParam, 
     return app->WndProc(hWnd, msg, wParam, lParam);
 }
 
+LRESULT CALLBACK ParamsWindow::EditSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData)
+{
+    ParamsWindow* pThis = (ParamsWindow*)dwRefData;
+    
+    if(msg == WM_KEYDOWN)
+    {
+        if(wParam == VK_TAB)
+        {
+            int currentId = GetDlgCtrlID(hWnd);
+            int trackbarId = currentId - 1000;
+            int numTrackbars = (int)pThis->m_trackbars.size();
+            
+            if(numTrackbars > 0)
+            {
+                bool shiftPressed = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                int nextId;
+                
+                if(shiftPressed)
+                {
+                    nextId = trackbarId - 1;
+                    if(nextId < 0)
+                        nextId = numTrackbars - 1;
+                }
+                else
+                {
+                    nextId = trackbarId + 1;
+                    if(nextId >= numTrackbars)
+                        nextId = 0;
+                }
+                
+                HWND nextEdit = pThis->m_trackbars[nextId].paramValueWnd;
+                SetFocus(nextEdit);
+                SendMessage(nextEdit, EM_SETSEL, 0, -1);
+                return 0;
+            }
+        }
+    }
+    else if(msg == WM_LBUTTONDOWN)
+    {
+        LRESULT result = DefSubclassProc(hWnd, msg, wParam, lParam);
+        SendMessage(hWnd, EM_SETSEL, 0, -1);
+        return result;
+    }
+    else if(msg == WM_NCDESTROY)
+    {
+        RemoveWindowSubclass(hWnd, EditSubclassProc, uIdSubclass);
+    }
+    
+    return DefSubclassProc(hWnd, msg, wParam, lParam);
+}
+
 ATOM ParamsWindow::MyRegisterClass(HINSTANCE hInstance)
 {
     WNDCLASSEXW wcex;
@@ -376,6 +427,7 @@ LRESULT CALLBACK ParamsWindow::WndProc(HWND hWnd, UINT message, WPARAM wParam, L
     }
     case WM_COMMAND: {
         UINT wmId = LOWORD(wParam);
+        UINT wmEvent = HIWORD(wParam);
         switch(wmId)
         {
         case BN_CLICKED: {
@@ -397,6 +449,54 @@ LRESULT CALLBACK ParamsWindow::WndProc(HWND hWnd, UINT message, WPARAM wParam, L
             }
         }
             return 0;
+        default: {
+            if((wmEvent == EN_CHANGE || wmEvent == EN_KILLFOCUS) && wmId >= 1000)
+            {
+                int trackbarId = wmId - 1000;
+                if(trackbarId >= 0 && trackbarId < m_trackbars.size())
+                {
+                    WCHAR buffer[256];
+                    GetWindowTextW((HWND)lParam, buffer, 256);
+                    
+                    try
+                    {
+                        float inputValue = std::stof(buffer);
+                        auto& trackbar = m_trackbars[trackbarId];
+                        auto p = *trackbar.params.begin();
+                        
+                        if(inputValue < p->minValue)
+                            inputValue = p->minValue;
+                        if(inputValue > p->maxValue)
+                            inputValue = p->maxValue;
+                        
+                        int newPos = (int)roundf(trackbar.steps * (inputValue - p->minValue) / (p->maxValue - p->minValue));
+                        SendMessage(trackbar.trackBarWnd, TBM_SETPOS, TRUE, newPos);
+                        
+                        for(auto& tp : trackbar.params)
+                        {
+                            tp->currentValue = inputValue;
+                        }
+                        
+                        if(wmEvent == EN_KILLFOCUS)
+                        {
+                            SetWindowText(trackbar.paramValueWnd, convertCharArrayToLPCWSTR(std::to_string(inputValue).c_str()));
+                        }
+                        
+                        m_captureManager.UpdateParams();
+                    }
+                    catch(...)
+                    {
+                        if(wmEvent == EN_KILLFOCUS)
+                        {
+                            auto& trackbar = m_trackbars[trackbarId];
+                            auto p = *trackbar.params.begin();
+                            SetWindowText(trackbar.paramValueWnd, convertCharArrayToLPCWSTR(std::to_string(p->currentValue).c_str()));
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
         }
     }
     }
@@ -473,20 +573,22 @@ void ParamsWindow::AddTrackbar(UINT iMin, UINT iMax, UINT iStart, UINT iSteps, c
 
     float value = p->minValue + (p->maxValue - p->minValue) * iStart / iSteps;
 
-    auto paramValueWnd = CreateWindowEx(0,
-                                        L"STATIC",
+    auto paramValueWnd = CreateWindowEx(WS_EX_CLIENTEDGE,
+                                        L"EDIT",
                                         convertCharArrayToLPCWSTR(std::to_string(value).c_str()),
-                                        SS_LEFT | WS_CHILD | WS_VISIBLE,
+                                        ES_LEFT | WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
                                         0,
                                         0,
-                                        (LONG)(m_dpiScale * STATIC_WIDTH),
-                                        (LONG)(m_dpiScale * STATIC_HEIGHT),
+                                        (LONG)(m_dpiScale * 100),
+                                        (LONG)(m_dpiScale * 25),
                                         m_mainWindow,
-                                        NULL,
+                                        (HMENU)(1000 + m_trackbars.size()),
                                         m_instance,
                                         NULL);
     SendMessage(hwndTrack, TBM_SETBUDDY, (WPARAM)FALSE, (LPARAM)paramValueWnd);
     SendMessage(paramValueWnd, WM_SETFONT, (LPARAM)m_font, true);
+    
+    SetWindowSubclass(paramValueWnd, EditSubclassProc, 0, (DWORD_PTR)this);
 
     ParamsTrackbar pt;
     pt.paramName     = name;
